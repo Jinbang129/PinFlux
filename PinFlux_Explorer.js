@@ -502,9 +502,12 @@ btnRow.add(ui.Button({label:'Apply',      style:{width:'100px', padding:'4px 0',
 sidebar.add(btnRow);
 
 // ==================================================
-// 6. Inspector
+// 4. Inspector
 // ==================================================
-sidebar.add(ui.Label('4. Inspector', {fontWeight:'bold', fontSize:'13px', color:'#333', margin:'4px 0 4px 0'}));
+function sidebarHeading(title) {
+  sidebar.add(ui.Label(title, {fontWeight:'bold', fontSize:'13px', color:'#333', margin:'4px 0 4px 0'}));
+}
+sidebarHeading('4. Inspector');
 
 var dataInspectorActive = false;
 var siteInspectorActive = false;
@@ -1080,7 +1083,7 @@ function switchInspector(){
   analysis.style().set('shown',dataInspectorActive||siteInspectorActive);
   siteTools.style().set('shown',siteInspectorActive);
   checkRange();
-  if(dataInspectorActive||siteInspectorActive){draw.stop();drawing=false;}
+  if(dataInspectorActive||siteInspectorActive) finishDrawing();
 }
 function sample(img,pt,cb){
   img.reduceRegion({reducer:ee.Reducer.first(),geometry:pt,crs:production.grid,scale:463.3127165279165,maxPixels:10000}).evaluate(cb);
@@ -1457,24 +1460,41 @@ function exportImage(image){
   var valid=image.mask().reduce(ee.Reducer.min()).gt(0).unmask(0,false).rename('VALID_MASK');
   return image.toFloat().unmask(-9999,false).addBands(valid.toFloat());
 }
-var rasterTools=detail(),rasterLink=ui.Panel(),exportOpen=false,drawing=false;
-var draw=theMap.drawingTools();draw.setLinked(false);draw.setDrawModes(['rectangle']);draw.setShown(false);
-var exportButton=action('▸ Export map',function(){
-  exportOpen=!exportOpen;exportButton.setLabel(exportOpen?'▾ Export map':'▸ Export map');
-  rasterTools.style().set('shown',exportOpen);draw.setShown(exportOpen);
-  if(!exportOpen){draw.stop();drawing=false;}
-});
-sidebar.add(exportButton);sidebar.add(rasterTools);
+// 5. Export map
+sidebar.add(ui.Panel({style:{margin:'4px 0 6px 0', border:'0.5px solid #ccc'}}));
+sidebarHeading('5. Export map');
+var rasterTools=ui.Panel({style:{margin:'0',padding:'0',stretch:'horizontal'}});
+var rasterLink=ui.Panel(),drawing=false;
+var draw=theMap.drawingTools();
+draw.setLinked(false);
+draw.setDrawModes(['rectangle']);
+draw.setShown(false);
+sidebar.add(rasterTools);
 rasterTools.add(timeStamp);
 rasterTools.add(hint('Draw a rectangle for the top layer. Large areas can be saved as one coarser file or as tiles on the original grid.'));
-rasterTools.add(action('Draw export region',function(){
-  resetRaster();draw.stop();draw.layers().reset([]);drawing=true;draw.setShape('rectangle');draw.draw();
-}));
+var regionButton=action('Draw export region',function(){
+  if(drawing){finishDrawing();return;}
+  resetRaster();
+  draw.stop();
+  draw.layers().reset([]);
+  drawing=true;
+  regionButton.setLabel('Cancel drawing');
+  draw.setShown(true);
+  draw.setShape('rectangle');
+  draw.draw();
+});
+rasterTools.add(regionButton);
+function finishDrawing(){
+  drawing=false;
+  draw.stop();
+  draw.setShown(false);
+  regionButton.setLabel('Draw export region');
+}
 function resetRaster(){
   exportId++;rasterLink.clear();timeStamp.setValue(currentImage?currentTitle+' · '+selectedDate:'Select a layer first.');
 }
-draw.onDraw(function(){drawing=false;draw.stop();resetRaster();});
-draw.onEdit(resetRaster);draw.onErase(function(){drawing=false;resetRaster();});
+draw.onDraw(function(){finishDrawing();resetRaster();});
+draw.onEdit(resetRaster);draw.onErase(function(){finishDrawing();resetRaster();});
 
 // Two Float32 bands. Leave room below the request limits of 32 MB and 10,000 pixels per side.
 function rasterPlan(info,edge){
