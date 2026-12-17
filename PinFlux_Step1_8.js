@@ -245,7 +245,7 @@ check(
 
 function runSelectedStep() {
   if (CURRENT_STEP >= 3 && !INPUT_FOLDER) {
-    print('Set INPUT_FOLDER to the study tables described in README_PIN.md.');
+    print('Set INPUT_FOLDER to the study tables described in README.md.');
     return;
   }
   if (CURRENT_STEP >= 4 && !outputPath(WORK_FOLDER)) {
