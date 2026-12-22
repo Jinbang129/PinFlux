@@ -20,6 +20,7 @@ var ENSEMBLE_CALIBRATION_SEED = EXPERIMENT_SEED + 100002;
 var STEP_TAG = 'Tower0920_261216';
 var SENSOR = 'Suomi-NPP';
 var EXPORT_CSV_FOLDER = 'GPP_steps';
+var PIN_GRID_FOLDER = WORK_FOLDER;
 var MAX_EXPORTS = 2;
 var submitted = 0;
 
@@ -82,6 +83,7 @@ function outputPath(value) {
 }
 var ASSET = {
   output: IMAGE_COLLECTION,
+  mappingSoil: READ_ROOT + 'GPP_inputs_static/soilgrids_30cm_S4_1km_r10_i5_depth',
 
   source:
     'projects/' +
@@ -242,6 +244,14 @@ check(
 
 // Each fitting population has its own pair of locally fitted Pin networks.
 // The estimation head uses a separate record split to estimate ensemble weights.
+
+function requireMappingSoil() {
+  var info = metadata(ASSET.mappingSoil), p = info && info.properties;
+  check(p && p.soil_static_version === 'soilgrids_30cm_S4_1km_r10_i5_depth' && p.build_stage === 'final' &&
+    p.profile_weight === 'thickness' && Number(p.grid_m) === 1000 &&
+    Number(p.radius_pixels) === 10 && Number(p.iterations) === 5 && p.validation === 'passed',
+    'Step 8 requires the verified S4 soil image.');
+}
 
 function runSelectedStep() {
   if (CURRENT_STEP >= 3 && !INPUT_FOLDER) {
@@ -415,6 +425,7 @@ function runSelectedStep() {
   else if (CURRENT_STEP === 8) {
     // Both configurations use all eligible Main observations for mapping.
 
+    requireMappingSoil();
     var production = openStage(8);
     if (!production) return;
     var pool8 = splitForWeights(production, production.main, ee.FeatureCollection([]));
@@ -860,6 +871,49 @@ function filledIndices(date) {
     .unmask(0, false)
     .addBands(current.mask().reduce(ee.Reducer.min()).unmask(0, false).rename('SOURCE_ORIGINAL'));
 }
+function annualSurface(date) {
+  var lcCol = ee.ImageCollection('MODIS/061/MCD12Q1');
+  var year = ee
+    .Number(date.get('year'))
+    .min(ee.Date(lcCol.aggregate_max('system:time_start')).get('year'));
+  // A valid annual class takes precedence over the preceding year, including water.
+  var cover = lcCol
+    .filter(ee.Filter.calendarRange(year.subtract(1), year, 'year'))
+    .sort('system:time_start')
+    .map(function (im) {
+      var code = im.select('LC_Type1');
+      return code
+        .addBands(
+          code
+            .multiply(0)
+            .toInt16()
+            .add(ee.Date(im.get('system:time_start')).get('year'))
+            .toInt16()
+            .rename('LC_YEAR')
+        )
+        .updateMask(code.gte(1).and(code.lte(17)));
+    })
+    .mosaic()
+    .setDefaultProjection(GRID);
+  var lc = cover.select('LC_Type1').rename('Pixel_IGBP');
+  var land = lc
+    .gte(1)
+    .and(lc.lte(16))
+    .and(WATER_MASK.unmask(0, false).eq(0))
+    .setDefaultProjection(GRID);
+  var oneHot = buildIgbpOneHotImage(lc);
+  var main = lc
+    .remap(
+      IGBP_VALS,
+      IGBP_VALS.map(function () {
+        return 1;
+      }),
+      0
+    )
+    .eq(1);
+  return {lc:lc, land:land, oneHot:oneHot, cover:cover, main:main};
+}
+
 function inputImage(date) {
   date = ee.Date(date);
   var end = getEightDayEndExclusive(date),
@@ -895,37 +949,8 @@ function inputImage(date) {
   night = night.unmask(
     era.select('Tskin_Night_K').multiply(fit.select('slope_night')).add(fit.select('intercept_night'))
   );
-  var soil = ee.Image(ASSET.soil),
-    lcCol = ee.ImageCollection('MODIS/061/MCD12Q1');
-  var year = ee
-    .Number(date.get('year'))
-    .min(ee.Date(lcCol.aggregate_max('system:time_start')).get('year'));
-  // A valid annual class takes precedence over the preceding year, including water.
-  var cover = lcCol
-    .filter(ee.Filter.calendarRange(year.subtract(1), year, 'year'))
-    .sort('system:time_start')
-    .map(function (im) {
-      var code = im.select('LC_Type1');
-      return code
-        .addBands(
-          code
-            .multiply(0)
-            .toInt16()
-            .add(ee.Date(im.get('system:time_start')).get('year'))
-            .toInt16()
-            .rename('LC_YEAR')
-        )
-        .updateMask(code.gte(1).and(code.lte(17)));
-    })
-    .mosaic()
-    .setDefaultProjection(GRID);
-  var lc = cover.select('LC_Type1').rename('Pixel_IGBP');
-  var land = lc
-    .gte(1)
-    .and(lc.lte(16))
-    .and(WATER_MASK.unmask(0, false).eq(0))
-    .setDefaultProjection(GRID);
-  var oneHot = buildIgbpOneHotImage(lc);
+  var soil = ee.Image(ASSET.mappingSoil), base = annualSurface(date);
+  var lc=base.lc, land=base.land, cover=base.cover, oneHot=base.oneHot, main=base.main;
   var image = current
     .select(['EVI2_idx', 'NDWI_idx'])
     .addBands(delta)
@@ -940,28 +965,20 @@ function inputImage(date) {
     .setDefaultProjection(GRID)
     .updateMask(land);
   var direct = current.select('SOURCE_ORIGINAL').and(previous.select('SOURCE_ORIGINAL'));
-  var light = getSolarZenithAngle(date, null)
+  var illumination = getSolarZenithAngle(date, null)
     .lte(MAX_SOLAR_ZENITH)
-    .setDefaultProjection(GRID)
-    .updateMask(land);
-  var main = lc
-    .remap(
-      IGBP_VALS,
-      IGBP_VALS.map(function () {
-        return 1;
-      }),
-      0
-    )
-    .eq(1);
+    .setDefaultProjection(GRID);
+  var light = illumination.updateMask(land);
+  // Table 2. Bits 0–3 describe original inputs before gap filling.
+  // Bit 4 describes illumination and bit 5 describes land, independently of prediction.
   var qc = direct
     .unmask(0, false)
     .toUint8()
     .add(lstValid.toUint8().leftShift(1))
     .add(soil.select('QC_SOIL_VALID').unmask(0, false).eq(1).toUint8().leftShift(2))
     .add(eraValid.toUint8().leftShift(3))
-    .add(light.toUint8().leftShift(4))
-    .add(land.toUint8().leftShift(5))
-    .add(main.toUint8().leftShift(6));
+    .add(illumination.unmask(0, false).toUint8().leftShift(4))
+    .add(land.unmask(0, false).toUint8().leftShift(5));
   var p1 = ERA5.filterDate(date.advance(-1, 'month'), date).select('total_precipitation_sum').sum();
   var sources = ee.Image.cat([
     current.select('SOURCE_ORIGINAL').rename('QC_VIIRS_REAL'),
@@ -978,10 +995,10 @@ function inputImage(date) {
     .toUint8();
   return image
     .addBands(sources)
-    .addBands(qc.rename('QC_BASE').updateMask(land))
     .addBands(light.rename('LIGHT_VALID'))
     .addBands(main.rename('ROUTE_MAIN'))
-    .updateMask(land);
+    .updateMask(land)
+    .addBands(qc.unmask(0, false).toUint8().rename('QC_BASE'));
 }
 
 // =============================================================================
@@ -1052,7 +1069,7 @@ function loadSpecs(purpose) {
   if (!specs.Main || !specs.Fallback) throw new Error('Missing Main or Fallback network parameters.');
   return specs;
 }
-function pinForward(input, spec, isImage) {
+function pinParameters(input, spec, isImage) {
   var C = isImage
     ? function (v) {
         return ee.Image(v);
@@ -1090,12 +1107,35 @@ function pinForward(input, spec, isImage) {
     if (i < 2) a = a.max(0);
     if (isImage) a = a.setDefaultProjection(GRID);
   });
-  var p = spec.param_names.map(function (_, i) {
+  return spec.param_names.map(function (_, i) {
     var z = isImage ? a.arrayGet([i, 0]) : a.get([i, 0]);
     return sigmoid(z)
       .multiply(spec.param_upper[i] - spec.param_lower[i])
       .add(spec.param_lower[i]);
   });
+}
+
+function pinForward(input, spec, isImage, grid) {
+  var C = isImage
+    ? function (v) {
+        return ee.Image(v);
+      }
+    : function (v) {
+        return ee.Number(v);
+      };
+  var get = isImage
+    ? function (n) {
+        return input.select(n);
+      }
+    : function (n) {
+        return ee.Number(input.get(n));
+      };
+  var sigmoid = function (v) {
+    return C(1).divide(v.multiply(-1).exp().add(1));
+  };
+  var p = grid && isImage ? spec.param_names.map(function (name) {
+    return grid.image.select(name);
+  }) : pinParameters(input, spec, isImage);
   var qe = get('EVI2_delta_1period').divide(spec.scaler.delta_std).max(-20).min(20).multiply(2).exp();
   var q = qe.subtract(1).divide(qe.add(1)),
     shift = p[9].multiply(q.max(0)).add(p[10].multiply(q.multiply(-1).max(0)));
@@ -1129,8 +1169,8 @@ function attachPin(f, spec) {
     .set(p + '_eff', z[1])
     .set(p + '_product', z[2]);
 }
-function pinImage(im, spec) {
-  var z = pinForward(im, spec, true),
+function pinImage(im, spec, grid) {
+  var z = pinForward(im, spec, true, grid),
     p = 'Pin' + spec.route;
   return im.addBands(ee.Image.cat(z).rename([p + '_light', p + '_eff', p + '_product']));
 }
@@ -2064,7 +2104,104 @@ function productionHeads(pool) {
   });
   return heads;
 }
-function outputImage(text, specs, heads, cal) {
+// Step 8 stores one parameter vector per land pixel on the native export grid.
+// Main uses the annual IGBP indicators. Fallback uses only soil and elevation.
+// The optical and weather responses are evaluated for every composite.
+function pinGrid() {
+  var bounds = [-20015109.354, -6671703, 20015109.354, 9451579];
+  var s = 463.3127165279165;
+  return {crs: 'SR-ORG:6974', transform: [s, 0, Math.floor(bounds[0]/s)*s, 0, -s, Math.ceil(bounds[3]/s)*s],
+    region: ee.Geometry.Rectangle(bounds, 'SR-ORG:6974', false)};
+}
+
+function pinSourceVersion(id) {
+  var meta = metadata(id);
+  check(meta && (meta.updateTime || meta.version), 'Missing source version for ' + id);
+  return String(meta.updateTime ? Date.parse(meta.updateTime.slice(0,23) + 'Z') :
+                Math.floor(Number(meta.version) / 1000));
+}
+
+function pinAssetInfo(year, specs) {
+  var lc = ee.ImageCollection('MODIS/061/MCD12Q1');
+  var y = Math.min(year, ee.Date(lc.aggregate_max('system:time_start')).get('year').getInfo());
+  var ids = lc.filter(ee.Filter.calendarRange(y - 1, y, 'year')).sort('system:time_start')
+    .aggregate_array('system:index').getInfo();
+  check(ids.length && Number(ids[ids.length-1].slice(0,4)) === y, 'Missing annual land cover');
+  var src = [parameterTable('production'), ASSET.mappingSoil, 'USGS/GMTED2010_FULL',
+    'MODIS/006/MOD44W/2015_01_01'].concat(ids.map(function (v) {return 'MODIS/061/MCD12Q1/' + v;}));
+  var names = specs.Main.param_names;
+  check(names.length === 11 && names.join('|') === specs.Fallback.param_names.join('|'), 'PIN band order');
+  var tag = 'PIN11_' + y, id = PIN_GRID_FOLDER + '/' + tag;
+  return {id:id, year:y, name:tag, names:names,
+    key:['pin11_grid_v1', y, names.join('|'), IGBP_VALS.join(',')].concat(src.map(function (s) {
+      return s + '@' + pinSourceVersion(s);
+    })).join('|')};
+}
+
+function annualPinImage(info, specs) {
+  var base = annualSurface(ee.Date.fromYMD(info.year, 1, 1));
+  var soil = ee.Image(ASSET.mappingSoil);
+  var staticBands = soil.select(['SOC_30cm','Nitrogen_30cm','Texture_30cm'])
+    .addBands(ee.Image('USGS/GMTED2010_FULL').select('mea').rename('ELEV_m'))
+    .addBands(base.oneHot).setDefaultProjection(GRID).updateMask(base.land);
+  function parameters(spec, mask) {
+    return ee.Image.cat(pinParameters(staticBands.updateMask(mask), spec, true))
+      .rename(info.names).toDouble().setDefaultProjection(GRID);
+  }
+  return ee.ImageCollection.fromImages([parameters(specs.Main, base.main),
+    parameters(specs.Fallback, base.main.not())]).mosaic().setDefaultProjection(GRID)
+    .set({pin_key:info.key, land_cover_year:info.year, pin_weights:parameterTable('production'),
+      mapping_soil:ASSET.mappingSoil, pin_grid_version:'pin11_grid_v1'});
+}
+
+function exportPinGrid(info, specs) {
+  var g = pinGrid();
+  Export.image.toAsset({image:annualPinImage(info, specs), description:info.name, assetId:info.id,
+    crs:g.crs, crsTransform:g.transform, region:g.region, maxPixels:4e9, pyramidingPolicy:{'.default':'sample'}});
+}
+
+// Compare all eleven bands, including missing pixels, with the network evaluated in place.
+function checkPinGrid(info, specs) {
+  var g = pinGrid(), image = ee.Image(info.id);
+  var meta = image.getInfo(), props = meta.properties, b = meta.bands;
+  check(props.pin_key === info.key && b.map(function (v) {return v.id;}).join('|') === info.names.join('|'),
+        'PIN sources changed. Build a new grid in a separate folder.');
+  check(b.every(function (v) {
+    return v.crs === g.crs && v.dimensions.join(',') === '86400,34800' &&
+      v.data_type.precision === 'double' && v.crs_transform.every(function(x,i) {return Math.abs(x-g.transform[i])<1e-8;});
+  }), 'Unexpected PIN parameter grid');
+  var points = [[-72.25,42.35],[-60,-5],[20,0],[135.05,-25.05],[105,25],[20,50],[-100,40],
+    [-71.06,42.36],[-73.99,40.75],[-87.63,41.88],[116.4,39.91],[139.74,35.68],
+    [11,25],[8,26],[25,25],[60,30],[-41.853,76.171],[-30,0],[0,-55],[155,8]];
+  var expected = annualPinImage(info, specs);
+  var err = image.unmask(-9999,false).subtract(expected.unmask(-9999,false)).abs()
+    .reduce(ee.Reducer.max()).rename('err');
+  var route = annualSurface(ee.Date.fromYMD(info.year,1,1)).main.updateMask(expected.select(0).mask());
+  var rows = err.addBands(route.unmask(-1,false).rename('route')).sampleRegions({
+    collection:ee.FeatureCollection(points.map(function(p) {return ee.Feature(ee.Geometry.Point(p));})),
+    projection:ee.Projection(g.crs,g.transform), geometries:false, tileScale:4
+  }).getInfo().features;
+  check(rows.length === points.length && rows.every(function (r) {return typeof r.properties.err === 'number' && r.properties.err <= 1e-12;}) &&
+    [-1,0,1].every(function (v) {return rows.some(function (r) {return r.properties.route === v;});}),
+    'Check Main, Fallback and masked PIN samples');
+  return image;
+}
+
+function preparePinGrid(specs) {
+  var info = pinAssetInfo(MAP_YEAR, specs);
+  if (!exists(info.id)) {
+    if (room() && !activeDescriptions()[info.name]) {
+      exportPinGrid(info, specs);
+      submitted++;
+    }
+    print('Step 8 uses the annual parameter image. Run Step 8 again after its export completes.', info.id);
+    return null;
+  }
+  info.image = checkPinGrid(info, specs);
+  return info;
+}
+
+function outputImage(text, specs, heads, cal, grid) {
   var d = ee.Date(text),
     end = getEightDayEndExclusive(d),
     input = inputImage(d);
@@ -2072,12 +2209,12 @@ function outputImage(text, specs, heads, cal) {
     light = input.select('LIGHT_VALID'),
     lc = input.select('Pixel_IGBP');
   var m = predictRouteImage(
-    pinImage(input.updateMask(main.and(light)), specs.Main),
+    pinImage(input.updateMask(main.and(light)), specs.Main, grid),
     heads.Main,
     INPUT_BANDS_MAIN
   );
   var f = predictRouteImage(
-    pinImage(input.updateMask(main.not().and(light)), specs.Fallback),
+    pinImage(input.updateMask(main.not().and(light)), specs.Fallback, grid),
     heads.Fallback,
     INPUT_BANDS_FALLBACK
   );
@@ -2093,7 +2230,8 @@ function outputImage(text, specs, heads, cal) {
 
   var pred = combine(m.select('GPP'), f.select('GPP'), 'GPP');
   var land = input.select('QC_LAND').eq(1);
-  var valid = pred.mask().unmask(0, false).gt(0).and(light).and(land);
+  var covered = input.select('SOIL_HAS_DATA').unmask(0, false).eq(1);
+  var valid = pred.mask().unmask(0, false).gt(0).and(light).and(land).and(covered);
   var alpha = lc.remap(
     IGBP_VALS,
     IGBP_VALS.map(function (k) {
@@ -2110,14 +2248,21 @@ function outputImage(text, specs, heads, cal) {
   var fill = zeroWhenMissing(land, light, lc, north, valid);
   var gpp = combine(pred.updateMask(valid), lc.multiply(0).updateMask(fill), 'GPP').updateMask(land);
 
-  var qc = input.select('QC_BASE').toUint8().bitwiseOr(valid.toUint8().leftShift(7)).rename('QC_FLAGS');
+  // Table 2. Bit 6 records use of the main model. Bit 7 records a model estimate.
+  // Assigned zeros have neither bit set. QC remains available over water.
+  var estimated = valid.unmask(0, false).toUint8();
+  var usedMain = main.unmask(0, false).and(estimated).toUint8();
+  var qc = input.select('QC_BASE').unmask(0, false).toUint8()
+    .bitwiseOr(usedMain.leftShift(6))
+    .bitwiseOr(estimated.leftShift(7))
+    .rename('QC_FLAGS');
   var result = gpp
     .multiply(1000)
     .round()
     .clamp(0, 65535)
     .toUint16()
-    .addBands(unc.multiply(1000).round().clamp(0, 65535).toUint16())
-    .addBands(qc.toUint8());
+    .addBands(unc.multiply(1000).round().clamp(0, 65535).toUint16());
+  result = qc.toUint8().addBands(result).select(['GPP', 'Uncertainty_Calibrated', 'QC_FLAGS']);
   return result.setDefaultProjection(GRID).set({
     version: VERSION,
     workflow: STEP_TAG,
@@ -2134,9 +2279,24 @@ function outputImage(text, specs, heads, cal) {
     GPP_units: 'g C m-2 d-1',
     scale_factor: 0.001,
     QC_FLAGS_scale_factor: 1,
+    year: d.get('year'),
+    qc_schema: 'PinFlux_Table2',
+    qc_flags_description:
+      'Bit0 QC_VIIRS_VALID (original EVI2 and NDWI in both periods) | ' +
+      'Bit1 QC_LST_VALID (original day and night LST) | Bit2 QC_SOIL_VALID (original SoilGrids) | ' +
+      'Bit3 QC_ERA5_VALID (all retained ERA5-Land inputs original) | Bit4 QC_LIGHT_VALID (SZA <= 85 degrees) | ' +
+      'Bit5 QC_LAND (land) | Bit6 QC_IGBP_TRAINED (main model used) | Bit7 QC_PRED_VALID (model prediction produced)',
+    uncertainty_calibrated_note: 'Member SD scaled by class-specific alpha for Main or pooled alpha for Fallback.',
+    Uncertainty_Calibrated_units: 'g C m-2 d-1',
+    missing_values: 'Native band masks for GPP and uncertainty. QC_FLAGS is defined throughout the output domain.',
     source_step3: ASSET.source,
-    soil_asset: ASSET.soil,
+    soil_asset: ASSET.mappingSoil,
+    training_soil_asset: ASSET.soil,
+    soil_profile_weight: 'thickness',
+    training_soil_profile_weight: 'thickness_times_bulk_density',
     pin_parameter_asset: parameterTable('production'),
+    pin_grid_asset: grid ? grid.id : 'inline',
+    pin_grid_year: grid ? grid.year : -1,
     land_cover_rule:
       'Latest valid MCD12Q1 class in target/latest available year and its preceding year; water excluded',
 
@@ -2168,6 +2328,13 @@ function mapPeriods(pool, specs) {
   var cal = loadCalibration(),
     heads = productionHeads(pool),
     grid = GRID.getInfo();
+  // Match the origin and extent of the archived eight-day GPP images.
+  var archiveBounds = [-20015109.354, -6671703, 20015109.354, 9451579];
+  var pixel = grid.transform[0];
+  var archiveTransform = [
+    pixel, 0, Math.floor(archiveBounds[0] / pixel) * pixel,
+    0, -pixel, Math.ceil(archiveBounds[3] / pixel) * pixel
+  ];
   var complete = yearDates(MAP_YEAR);
   check(
     MAP_DATES.length > 0 &&
@@ -2176,6 +2343,8 @@ function mapPeriods(pool, specs) {
       }),
     'Invalid or unfinished composite.'
   );
+  var annual = preparePinGrid(specs);
+  if (!annual) return;
   var target = PATHS.step8_asset_out;
   requireAsset(target);
 
@@ -2188,20 +2357,16 @@ function mapPeriods(pool, specs) {
       var file = imageName(text);
       var id = target + '/' + file;
       if (active[file] || exists(id) || !chooseSensor(text)) return;
-      var im = outputImage(text, specs, heads, cal);
+      var im = outputImage(text, specs, heads, cal, annual);
       Export.image.toAsset({
         image: im,
         description: file,
         assetId: id,
         crs: grid.crs,
-        crsTransform: grid.transform,
-        region: ee.Geometry.Rectangle(
-          [-20015109.354, -10007554.677, 20015109.354, 10007554.677],
-          grid.crs,
-          false
-        ),
+        crsTransform: archiveTransform,
+        region: ee.Geometry.Rectangle(archiveBounds, grid.crs, false),
         maxPixels: 4e9,
-        pyramidingPolicy: { GPP: 'mean', Uncertainty_Calibrated: 'mean', QC_FLAGS: 'sample' }
+        pyramidingPolicy: { GPP: 'mean', Uncertainty_Calibrated: 'mean', QC_FLAGS: 'mode' }
       });
       submitted++;
     });

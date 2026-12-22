@@ -78,7 +78,8 @@ The table gives asset paths relative to `projects/globalecology-486921/assets/`.
 | Eight-day tower GPP for the Explorer | `PinFlux_EC_GPP_8day_chart_261215` |
 | Droughts and heatwaves | `PinFlux_Explorer_events_261215` |
 | Record identifiers and seeded partition | `all_sites_8day_outputs_gpp_8day_for_gee_v2_260918_8/Step3_siteIGBP_delta_precip8_fresh_siteid` |
-| Soil properties and source flags | `GPP_inputs_static/soilgrids_mean_30cm_staged_v9_axis_gpp_sites_v2` |
+| Mapping soil properties and source flags | `GPP_inputs_static/soilgrids_30cm_S4_1km_r10_i5_depth` |
+| Tower soil properties and source flags | `GPP_inputs_static/soilgrids_mean_30cm_staged_v9_axis_gpp_sites_v2` |
 | Surface temperature coefficients and climatology | `all_sites_8day_outputs/LstTskinFit_AllYears` and `meteologic_images` |
 
 ### Steps 1–3 · Observations and predictors
@@ -134,6 +135,12 @@ Steps 4–7 export predictions and metrics to `GPP_steps`. The metric `R2` is th
 
 Set `MAP_YEAR` and `MAP_DATES` to a year and its composite start dates. Intervals begin on 1 January and advance by eight days. The last interval ends at the start of the following year. Each configuration uses its own production parameters and fitted estimation head. The uncertainty factors come from Step 5.
 
-For each period the script selects the complete Suomi-NPP input series when available and otherwise checks NOAA-21. It records the platform in `input_sensor`. The model uses the fitted parameters directly when the input platform changes. Soil properties come from the shared static image.
+For each period the script selects the complete Suomi-NPP input series when available and otherwise checks NOAA-21. It records the platform in `input_sensor`. The model uses the fitted parameters directly when the input platform changes. Mapping uses the static S4 soil image. The original tower soil properties remain part of the fitted model.
+
+**Annual Pin parameters.** Step 8 first creates `PIN11_YYYY` in `WORK_FOLDER`. Start the export under **Tasks** and run Step 8 again when it finishes. The year identifies the most recent MCD12Q1 land-cover map available for the requested period. Several years of GPP can therefore share one parameter image. Allow space for eleven double-precision bands on the native grid.
+
+Each land pixel stores the eleven parameters from the applicable network. The Main network uses soil, elevation and land cover. The Fallback network uses soil and elevation. The script checks the source versions, grid, band order and sample values before reusing the image. Keep each independent fit in its own folder.
+
+For every eight-day period, the script combines those parameters with the current satellite and meteorological predictors to calculate the light, efficiency and product features. The RF, GBDT and SVR predictions determine GPP and calibrated spread. The `pin_grid_asset` and `pin_grid_year` properties identify the grid used for each map.
 
 Step 8 writes each `PIN_GPP_YYYYMMDD` image to your own `IMAGE_COLLECTION`. Published maps remain available through [PinFlux.js](PinFlux.js). The [band definitions](#reading-the-maps) describe the units and quality bits.
