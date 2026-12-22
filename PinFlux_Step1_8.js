@@ -2,10 +2,9 @@
 // Google Earth Engine · Native VIIRS grid · Eight-day intervals
 
 // Study design
-var CURRENT_STEP = 1;                // Steps 1–8
+var CURRENT_STEP = 8;                // Steps 1–8
 var TEMPORAL_SPLIT_YEAR = 2019;      // Step 6, first year of evaluation (2013–2025)
-var MAP_YEAR = 2026;                 // Step 8, year of the composite start dates
-var MAP_DATES = ['2026-11-25', '2026-11-17'];
+var MAP_YEAR = 2026;                 // Step 8, all eligible intervals, newest first
 // Use a separate folder for each independent reproduction.
 var WORK_FOLDER = '';                // projects/your-project/assets/PinFlux_work
 var IMAGE_COLLECTION = '';           // projects/your-project/assets/PinFlux_maps
@@ -21,7 +20,7 @@ var STEP_TAG = 'Tower0920_261216';
 var SENSOR = 'Suomi-NPP';
 var EXPORT_CSV_FOLDER = 'GPP_steps';
 var PIN_GRID_FOLDER = WORK_FOLDER;
-var MAX_EXPORTS = 2;
+var FIT_BATCH_SIZE = 2;             // Table and classifier checkpoints
 var submitted = 0;
 
 // The reserved Fallback sites have separate calibration and evaluation groups.
@@ -527,7 +526,7 @@ function jobName(id) {
 }
 
 function room() {
-  return submitted < MAX_EXPORTS;
+  return CURRENT_STEP === 8 || submitted < FIT_BATCH_SIZE;
 }
 function saveTable(id, makeRows) {
   if (exists(id)) return true;
@@ -545,7 +544,13 @@ function saveTable(id, makeRows) {
 function activeDescriptions() {
   var set = {};
   taskList().forEach(function (t) {
-    if (t.state === 'READY' || t.state === 'RUNNING') set[t.description] = true;
+    if (['READY','PENDING','RUNNING','CANCEL_REQUESTED','CANCELLING'].indexOf(t.state) >= 0) {
+      set[t.description] = true;
+      (t.destination_uris || []).forEach(function (uri) {
+        var dest = decodeURIComponent(uri).split('/').pop();
+        if (/^PIN_GPP_[0-9]{8}$/.test(dest)) set[dest] = true;
+      });
+    }
   });
   return set;
 }
@@ -1992,77 +1997,85 @@ function yearDates(y) {
   }
   return rows.reverse();
 }
-function satelliteCoverage(text) {
-  var d = ee.Date(text),
-    end = getEightDayEndExclusive(d),
-    p = getPreviousEightDayStart(d);
-  var expected = end.difference(d, 'day');
-  var report = ee
-    .Dictionary({
-      calendar: d
-        .difference(ee.Date.fromYMD(d.get('year'), 1, 1), 'day')
-        .mod(8)
-        .eq(0),
-      sr: VIIRS_REF_COL.filterDate(d, d.advance(1, 'day')).size(),
-      previous_sr: VIIRS_REF_COL.filterDate(p, p.advance(1, 'day')).size(),
-      lst_day: LST_DAY.filterDate(d, end).aggregate_count_distinct('system:time_start'),
-      lst_night: LST_NIGHT.filterDate(d, end).aggregate_count_distinct('system:time_start'),
-      expected_days: expected
-    })
-    .getInfo();
-  check(
-    report && (report.calendar === 1 || report.calendar === true),
-    'Unexpected composite start ' + text
-  );
-  ['sr', 'previous_sr', 'lst_day', 'lst_night', 'expected_days'].forEach(function (k) {
-    check(
-      typeof report[k] === 'number' && isFinite(report[k]) && report[k] >= 0,
-      'Invalid satellite response ' + k
-    );
+// Retrieve the seven source calendars once, including the preceding December.
+function sourceCalendar(year) {
+  var start = ee.Date.fromYMD(year - 1, 12, 1);
+  var end = ee.Date.fromYMD(year + 1, 1, 1);
+  var sources = {ERA5: ERA5};
+  ['VNP', 'VJ2'].forEach(function (prefix) {
+    ['09H1', '21A1D', '21A1N'].forEach(function (product) {
+      var key = prefix + product;
+      sources[key] = ee.ImageCollection('NASA/VIIRS/002/' + key);
+    });
   });
-  check(
-    report.sr <= 1 &&
-      report.previous_sr <= 1 &&
-      report.lst_day <= report.expected_days &&
-      report.lst_night <= report.expected_days,
-    'Ambiguous satellite coverage for ' + text
-  );
-  return (
-    report.sr === 1 &&
-    report.previous_sr === 1 &&
-    report.lst_day === report.expected_days &&
-    report.lst_night === report.expected_days
-  );
+  var dates = {};
+  Object.keys(sources).forEach(function (key) {
+    dates[key] = sources[key].filterDate(start, end).aggregate_array('system:time_start');
+  });
+  var raw = ee.Dictionary(dates).getInfo();
+  var counts = {};
+  Object.keys(sources).forEach(function (key) {
+    check(Array.isArray(raw[key]), 'Missing source calendar for ' + key);
+    var days = {};
+    raw[key].forEach(function (time) {
+      var day = Math.floor(time / 86400000);
+      days[day] = (days[day] || 0) + 1;
+    });
+    counts[key] = days;
+  });
+  return counts;
 }
-function completeWeather(text) {
-  var d = ee.Date(text),
-    end = getEightDayEndExclusive(d),
-    start = d.advance(-1, 'month');
-  var r = ee
-    .Dictionary({
-      days: end.difference(d, 'day'),
-      month: d.difference(start, 'day'),
-      current: ERA5.filterDate(d, end).aggregate_count_distinct('system:time_start'),
-      prior: ERA5.filterDate(start, d).aggregate_count_distinct('system:time_start')
-    })
-    .getInfo();
-  return r.days > 0 && r.month > 0 && r.current === r.days && r.prior === r.month;
-}
-function chooseSensor(text) {
-  selectSensor('Suomi-NPP');
-  if (!satelliteCoverage(text)) {
-    selectSensor('NOAA-21');
-    if (!satelliteCoverage(text)) {
-      print('Incomplete VIIRS coverage', text);
-      return false;
-    }
-  }
-  if (!completeWeather(text)) {
-    print('Incomplete ERA5-Land coverage', text);
-    return false;
-  }
 
-  return true;
+function periodSensor(text, calendar) {
+  var day = 86400000;
+  var t = new Date(text + 'T00:00:00Z');
+  var y = t.getUTCFullYear(), m = t.getUTCMonth();
+  var first = t.getTime() / day;
+  var end = Math.min(first + 8, Date.UTC(y + 1, 0, 1) / day);
+  var previous = first === Date.UTC(y, 0, 1) / day ? Date.UTC(y - 1, 0, 1) / day + 360 : first - 8;
+  var lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  var prior = Date.UTC(y, m - 1, Math.min(t.getUTCDate(), lastDay)) / day;
+  function complete(key, from) {
+    for (var i = from; i < end; i++) {
+      if (!calendar[key][i]) return false;
+    }
+    return true;
+  }
+  function satellite(prefix) {
+    var sr = calendar[prefix + '09H1'];
+    check(!(sr[first] > 1 || sr[previous] > 1), 'Ambiguous reflectance for ' + text);
+    return sr[first] === 1 && sr[previous] === 1 &&
+      complete(prefix + '21A1D', first) && complete(prefix + '21A1N', first);
+  }
+  if (!complete('ERA5', prior)) return null;
+  if (satellite('VNP')) return 'Suomi-NPP';
+  return satellite('VJ2') ? 'NOAA-21' : null;
+}
+
+// Match completed images by collection and running exports by their destination or name.
+function occupiedPeriods(target) {
+  var occupied = activeDescriptions();
+  var ids = ee.ImageCollection(target).aggregate_array('system:index').getInfo();
+  check(Array.isArray(ids), 'Cannot read the output collection.');
+  ids.forEach(function (id) { occupied[id] = true; });
+  return occupied;
+}
+
+function planYear(year, target) {
+  check(typeof year === 'number' && year % 1 === 0 && year >= 2012 && year <= 9999,
+        'Set MAP_YEAR to a VIIRS year.');
+  var periods = yearDates(year);
+  if (!periods.length) return [];
+  var occupied = occupiedPeriods(target);
+  var missing = periods.filter(function (d) { return !occupied[imageName(d)]; });
+  if (!missing.length) return [];
+  var calendar = sourceCalendar(year);
+  var ready = [];
+  missing.forEach(function (d) {
+    var sensor = periodSensor(d, calendar);
+    if (sensor) ready.push({date: d, sensor: sensor});
+  });
+  return ready;
 }
 
 function predictRouteImage(image, bundle, bands) {
@@ -2312,7 +2325,8 @@ function outputImage(text, specs, heads, cal, grid) {
     temporal_statistic: 'mean_daily_GPP_over_actual_period',
 
     sensor_adaptation: SENSOR === 'NOAA-21' ? 'direct_transfer' : 'native',
-    output_status: 'independent_reproduction'
+    output_status: 'PRODUCTION',
+    production_entry: 'Independent reproduction'
   });
 }
 
@@ -2325,51 +2339,38 @@ function imageName(periodStart) {
 }
 
 function mapPeriods(pool, specs) {
-  var cal = loadCalibration(),
-    heads = productionHeads(pool),
-    grid = GRID.getInfo();
-  // Match the origin and extent of the archived eight-day GPP images.
-  var archiveBounds = [-20015109.354, -6671703, 20015109.354, 9451579];
-  var pixel = grid.transform[0];
-  var archiveTransform = [
-    pixel, 0, Math.floor(archiveBounds[0] / pixel) * pixel,
-    0, -pixel, Math.ceil(archiveBounds[3] / pixel) * pixel
-  ];
-  var complete = yearDates(MAP_YEAR);
-  check(
-    MAP_DATES.length > 0 &&
-      MAP_DATES.every(function (d) {
-        return complete.indexOf(d) >= 0;
-      }),
-    'Invalid or unfinished composite.'
-  );
-  var annual = preparePinGrid(specs);
-  if (!annual) return;
   var target = PATHS.step8_asset_out;
   requireAsset(target);
-
-  var active = activeDescriptions();
-  MAP_DATES.slice()
-    .sort()
-    .reverse()
-    .forEach(function (text) {
-      if (!room()) return;
-      var file = imageName(text);
-      var id = target + '/' + file;
-      if (active[file] || exists(id) || !chooseSensor(text)) return;
-      var im = outputImage(text, specs, heads, cal, annual);
-      Export.image.toAsset({
-        image: im,
-        description: file,
-        assetId: id,
-        crs: grid.crs,
-        crsTransform: archiveTransform,
-        region: ee.Geometry.Rectangle(archiveBounds, grid.crs, false),
-        maxPixels: 4e9,
-        pyramidingPolicy: { GPP: 'mean', Uncertainty_Calibrated: 'mean', QC_FLAGS: 'mode' }
-      });
-      submitted++;
+  var plan = planYear(MAP_YEAR, target);
+  if (!plan.length) {
+    print('No additional complete intervals are available for', MAP_YEAR);
+    return;
+  }
+  var annual = preparePinGrid(specs);
+  if (!annual) return;
+  var cal = loadCalibration(), heads = productionHeads(pool);
+  var grid = pinGrid();
+  var occupied = occupiedPeriods(target);
+  var dates = [];
+  plan.forEach(function (period) {
+    var file = imageName(period.date);
+    if (occupied[file]) return;
+    selectSensor(period.sensor);
+    var image = outputImage(period.date, specs, heads, cal, annual);
+    Export.image.toAsset({
+      image: image,
+      description: file,
+      assetId: target + '/' + file,
+      crs: grid.crs,
+      crsTransform: grid.transform,
+      region: grid.region,
+      maxPixels: 4e9,
+      pyramidingPolicy: { GPP: 'mean', Uncertainty_Calibrated: 'mean', QC_FLAGS: 'mode' }
     });
+    occupied[file] = true;
+    dates.push(period.date);
+  });
+  print('Composite start dates, newest first', dates);
 }
 
 runSelectedStep();

@@ -133,7 +133,7 @@ Steps 4–7 export predictions and metrics to `GPP_steps`. The metric `R2` is th
 
 ### Step 8 · Global mapping
 
-Set `MAP_YEAR` and `MAP_DATES` to a year and its composite start dates. Intervals begin on 1 January and advance by eight days. The last interval ends at the start of the following year. Each configuration uses its own production parameters and fitted estimation head. The uncertainty factors come from Step 5.
+Once the project folders and output collection are configured, set `MAP_YEAR` and run Step 8. The script lists all completed eight-day intervals for that year, starting with the most recent. It skips images already in the output collection, queued or running exports and periods with incomplete inputs. Start the resulting exports in the **Tasks** tab. Clear stale unsubmitted entries before running Step 8 again. Intervals begin on 1 January and advance by eight days. The last interval ends at the start of the following year. Each configuration uses its own production parameters and fitted estimation head. The uncertainty factors come from Step 5.
 
 For each period the script selects the complete Suomi-NPP input series when available and otherwise checks NOAA-21. It records the platform in `input_sensor`. The model uses the fitted parameters directly when the input platform changes. Mapping uses the static S4 soil image. The original tower soil properties remain part of the fitted model.
 
